@@ -71,7 +71,7 @@ To run it on your Mac instead (the laptop has to be awake), add this with `cront
 ## 5. Prove it works (tests and evals)
 
 ```bash
-python -m unittest discover -s tests -v     # 16 offline tests, free, no key needed
+python -m unittest discover -s tests -v     # 19 offline tests, free, no key needed
 python evals/run_evals.py                   # 8 real-model scenarios, ~$1-2, prints a score
 ```
 

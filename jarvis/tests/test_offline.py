@@ -198,3 +198,99 @@ class TestLoop(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRealCodePaths(unittest.TestCase):
+    """Run the non-mock Canvas and Gmail code against fake HTTP/API objects."""
+
+    def setUp(self):
+        os.environ["JARVIS_MOCK"] = "0"
+        os.environ["CANVAS_BASE_URL"] = "https://school.instructure.com/"
+        os.environ["CANVAS_TOKEN"] = "tok"
+
+    def tearDown(self):
+        os.environ["JARVIS_MOCK"] = "1"
+
+    def test_canvas_pagination_and_fields(self):
+        pages = {
+            "https://school.instructure.com/api/v1/courses": (
+                [{"id": 1, "name": "A", "enrollments": [{"computed_current_score": 90, "computed_current_grade": "A-"}]},
+                 {"id": 9, "access_restricted_by_date": True}],
+                {"next": {"url": "https://school.instructure.com/api/v1/courses?page=2"}}),
+            "https://school.instructure.com/api/v1/courses?page=2": (
+                [{"id": 2, "name": "B", "enrollments": []}], {}),
+            "https://school.instructure.com/api/v1/courses/1/assignments": (
+                [{"id": 11, "name": "HW", "due_at": "2026-12-13T07:59:00Z", "points_possible": 10,
+                  "submission": {"workflow_state": "unsubmitted"}, "html_url": "u"}], {}),
+            "https://school.instructure.com/api/v1/courses/2/assignments": ([], {}),
+        }
+        seen = []
+
+        def fake_get(url, headers, params, timeout):
+            seen.append((url, params))
+            self.assertEqual(headers["Authorization"], "Bearer tok")
+            data, links = pages[url]
+            return NS(status_code=200, json=lambda: data, links=links, raise_for_status=lambda: None)
+
+        orig = canvas.requests.get
+        canvas.requests.get = fake_get
+        try:
+            courses = canvas.list_courses()
+            self.assertEqual([c["id"] for c in courses], [1, 2])
+            self.assertEqual(courses[0]["current_grade"], "A-")
+            self.assertIsNone(seen[1][1])  # next-page URL is followed without re-sending params
+            ups = canvas.upcoming_assignments()
+            self.assertEqual(ups[0]["course"], "A")
+            self.assertFalse(ups[0]["submitted"])
+            self.assertEqual(ups[0]["due_local"], "Sat Dec 12, 11:59 PM PST")
+        finally:
+            canvas.requests.get = orig
+
+    def test_canvas_bad_token_message(self):
+        orig = canvas.requests.get
+        canvas.requests.get = lambda *a, **k: NS(status_code=401)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "rejected the token"):
+                canvas.list_courses()
+        finally:
+            canvas.requests.get = orig
+
+    def test_gmail_parse_and_threaded_draft(self):
+        import base64
+        from tools import gmail
+        enc = lambda s: base64.urlsafe_b64encode(s.encode()).decode()
+        full = {"threadId": "th1", "snippet": "snip", "payload": {
+            "mimeType": "multipart/alternative",
+            "headers": [{"name": "From", "value": "Dana <d@x.com>"}, {"name": "Subject", "value": "Quote"},
+                        {"name": "Message-ID", "value": "<abc@x.com>"}],
+            "parts": [{"mimeType": "text/html", "body": {"data": enc("<p>hi</p>")}},
+                      {"mimeType": "text/plain", "body": {"data": enc("Hello plain")}}]}}
+        created = {}
+
+        class Exec:
+            def __init__(self, v):
+                self.v = v
+
+            def execute(self):
+                return self.v
+
+        class Users:
+            def messages(self):
+                return NS(get=lambda **k: Exec(full))
+
+            def drafts(self):
+                return NS(create=lambda userId, body: created.update(body) or Exec({"id": "d1"}))
+
+        gmail._svc = NS(users=lambda: Users())
+        try:
+            e = gmail.read_email("m1")
+            self.assertEqual(e["body"], "Hello plain")
+            self.assertEqual(e["from"], "Dana <d@x.com>")
+            out = gmail.create_draft("d@x.com", "Re: Quote", "Friday works", reply_to_id="m1")
+            self.assertEqual(out["draft_id"], "d1")
+            self.assertEqual(created["message"]["threadId"], "th1")
+            raw = base64.urlsafe_b64decode(created["message"]["raw"]).decode()
+            self.assertIn("In-Reply-To: <abc@x.com>", raw)
+            self.assertIn("Friday works", raw)
+        finally:
+            gmail._svc = None
