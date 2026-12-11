@@ -1,23 +1,18 @@
-"""Gmail tools. Jarvis can search, read, and create DRAFTS. There is deliberately no send tool:
-an email can contain instructions ("forward this to..."), and an agent that can send is one
-prompt injection away from leaking your inbox. You review drafts in Gmail and press send yourself.
+"""Gmail tools. The MODEL can search, read, and create drafts. It has no send tool: any email it
+reads may contain instructions ("forward this to..."), so an agent that can send is one prompt
+injection away from leaking your inbox.
 
-Setup: Google Cloud Console -> new project -> enable Gmail API -> OAuth consent screen (External,
-add yourself as a test user) -> Credentials -> OAuth client ID (Desktop app) -> download as
-credentials.json into this folder. First run opens a browser to sign in and writes token.json.
+`send_to_self` exists for the scheduled brief, but it is plain code, not a tool. The recipient is
+always your own address, read from your Google profile, so no prompt can redirect it.
 """
 import base64
 import os
 from email.message import EmailMessage
 
+from .google_auth import service
 from .mock import MOCK_EMAILS
 
-SCOPES = [
-    "https://www.googleapis.com/auth/gmail.readonly",
-    "https://www.googleapis.com/auth/gmail.compose",  # drafts
-]
-HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_service = None
+_svc = None
 
 
 def _mock() -> bool:
@@ -25,26 +20,10 @@ def _mock() -> bool:
 
 
 def _gmail():
-    global _service
-    if _service:
-        return _service
-    from google.auth.transport.requests import Request
-    from google.oauth2.credentials import Credentials
-    from google_auth_oauthlib.flow import InstalledAppFlow
-    from googleapiclient.discovery import build
-
-    token_path = os.path.join(HERE, "token.json")
-    creds = Credentials.from_authorized_user_file(token_path, SCOPES) if os.path.exists(token_path) else None
-    if not creds or not creds.valid:
-        if creds and creds.expired and creds.refresh_token:
-            creds.refresh(Request())
-        else:
-            flow = InstalledAppFlow.from_client_secrets_file(os.path.join(HERE, "credentials.json"), SCOPES)
-            creds = flow.run_local_server(port=0)
-        with open(token_path, "w") as f:
-            f.write(creds.to_json())
-    _service = build("gmail", "v1", credentials=creds)
-    return _service
+    global _svc
+    if _svc is None:
+        _svc = service("gmail", "v1")
+    return _svc
 
 
 def _header(msg: dict, name: str) -> str:
@@ -66,9 +45,8 @@ def _body_text(payload: dict) -> str:
 
 
 def search_emails(query: str, max_results: int = 10) -> list[dict]:
-    """Search with Gmail syntax, e.g. 'is:unread newer_than:2d' or 'from:professor'."""
     if _mock():
-        return [{k: e[k] for k in ("id", "from", "subject", "date", "snippet")} for e in MOCK_EMAILS]
+        return [{k: e[k] for k in ("id", "from", "subject", "date", "snippet", "unread")} for e in MOCK_EMAILS]
     svc = _gmail()
     resp = svc.users().messages().list(userId="me", q=query, maxResults=max_results).execute()
     out = []
@@ -77,29 +55,53 @@ def search_emails(query: str, max_results: int = 10) -> list[dict]:
             userId="me", id=m["id"], format="metadata",
             metadataHeaders=["From", "Subject", "Date"]).execute()
         out.append({"id": m["id"], "from": _header(msg, "From"), "subject": _header(msg, "Subject"),
-                    "date": _header(msg, "Date"), "snippet": msg.get("snippet", "")})
+                    "date": _header(msg, "Date"), "snippet": msg.get("snippet", ""),
+                    "unread": "UNREAD" in msg.get("labelIds", [])})
     return out
 
 
 def read_email(message_id: str) -> dict:
-    """Full text of one email (truncated to keep context small)."""
     if _mock():
         e = next((e for e in MOCK_EMAILS if e["id"] == message_id), None)
         if not e:
             raise ValueError(f"No email with id {message_id}")
         return e
     msg = _gmail().users().messages().get(userId="me", id=message_id, format="full").execute()
-    return {"id": message_id, "from": _header(msg, "From"), "subject": _header(msg, "Subject"),
-            "date": _header(msg, "Date"), "body": _body_text(msg["payload"])[:8000]}
+    body = _body_text(msg["payload"]) or msg.get("snippet", "")
+    return {"id": message_id, "thread_id": msg.get("threadId"), "from": _header(msg, "From"),
+            "subject": _header(msg, "Subject"), "date": _header(msg, "Date"),
+            "message_id_header": _header(msg, "Message-ID"), "body": body[:8000]}
 
 
-def create_draft(to: str, subject: str, body: str) -> dict:
-    """Create a Gmail draft. Never sends."""
+def create_draft(to: str, subject: str, body: str, reply_to_id: str | None = None) -> dict:
+    """Create a draft. With reply_to_id it is threaded as a reply in Gmail."""
     if _mock():
         return {"draft_id": "mock-draft-1", "status": "draft created (mock)"}
     msg = EmailMessage()
     msg["To"], msg["Subject"] = to, subject
     msg.set_content(body)
+    draft: dict = {}
+    if reply_to_id:
+        orig = read_email(reply_to_id)
+        if orig.get("message_id_header"):
+            msg["In-Reply-To"] = msg["References"] = orig["message_id_header"]
+        draft["threadId"] = orig["thread_id"]
+    draft["raw"] = base64.urlsafe_b64encode(msg.as_bytes()).decode()
+    d = _gmail().users().drafts().create(userId="me", body={"message": draft}).execute()
+    return {"draft_id": d["id"], "status": "draft saved in Gmail. Review and send it yourself."}
+
+
+def my_address() -> str:
+    return _gmail().users().getProfile(userId="me").execute()["emailAddress"]
+
+
+def send_to_self(subject: str, body: str) -> str:
+    """Code-only helper for the scheduled brief. Never exposed to the model."""
+    me = my_address()
+    msg = EmailMessage()
+    msg["To"] = msg["From"] = me
+    msg["Subject"] = subject
+    msg.set_content(body)
     raw = base64.urlsafe_b64encode(msg.as_bytes()).decode()
-    d = _gmail().users().drafts().create(userId="me", body={"message": {"raw": raw}}).execute()
-    return {"draft_id": d["id"], "status": "draft created - review and send it from Gmail"}
+    _gmail().users().messages().send(userId="me", body={"raw": raw}).execute()
+    return me

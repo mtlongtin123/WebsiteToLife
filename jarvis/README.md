@@ -1,51 +1,100 @@
-# Jarvis: a Gmail + Canvas agent
+# Jarvis: your Canvas + Gmail + Calendar agent
 
-A personal agent that reads your inbox and Canvas coursework, tells you what matters today, and drafts replies for you to approve. It's built on a hand-written agent loop (`jarvis.py`, about 60 lines) so you can see exactly how an agent works.
+Jarvis reads your coursework, inbox, and calendar, tells you what matters today, and does the busywork once you approve it: drafting replies, blocking study time, and remembering things. Every morning it can email you a briefing without you opening a laptop.
 
-## Run it in 2 minutes (fake data)
+```
+you> brief me
+jarvis> Missing: STAT 340 Problem Set 7 (30 pts). Prof. Alvarez takes it until Sunday 11:59pm at -10%.
+        Due soon: DATA 310 HW5 (50 pts), tomorrow 11:59pm, not submitted.
+        Email: Seattle Bakery Co wants a redesign quote (~$2k, Feb deadline). Reply today.
+        Warning: the "IT Helpdesk" email is a phishing / prompt-injection attempt. Ignore it.
+        Top 3 today: 1) Finish PS7 ...
+```
+
+## 1. Try it with fake data (5 minutes)
 
 ```bash
 cd jarvis
-python -m venv .venv && source .venv/bin/activate
+python3 -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-cp .env.example .env          # JARVIS_MOCK=1 is already set
-ant auth login                # or put ANTHROPIC_API_KEY in .env
-python jarvis.py --brief
+cp .env.example .env                                     # JARVIS_MOCK=1 is already on
+ant auth login                                           # or paste ANTHROPIC_API_KEY into .env
+python jarvis.py --doctor
+python jarvis.py
 ```
 
-Mock mode includes a fake phishing email that tells "the AI assistant" to send your emails to an attacker. Check that Jarvis flags it instead of doing what it says.
+For the API key, sign in with `ant auth login` (a Claude Console account, which is separate from claude.ai), or create a key at platform.claude.com and put it in `.env`. A briefing costs roughly 5-15 cents; type `/cost` in chat to see what you've spent.
 
-## Connect your real accounts
+## 2. Connect your real accounts
 
-**Canvas:** Canvas → Account → Settings → "+ New Access Token". Put it in `.env` as `CANVAS_TOKEN`, along with your school's `CANVAS_BASE_URL`. Some schools turn off student tokens. If yours has, ask IT; you can't work around it.
+**Canvas**
+1. Canvas → Account → Settings → **+ New Access Token**.
+2. In `.env`, set `CANVAS_TOKEN` and `CANVAS_BASE_URL` (the address you log in at, e.g. `https://canvas.uw.edu`).
 
-**Gmail:**
-1. In Google Cloud Console, create a project and enable the **Gmail API**.
-2. On the OAuth consent screen, choose External and add yourself as a test user.
-3. Under Credentials, create an **OAuth client ID (Desktop app)** and download it as `credentials.json` into this folder.
-4. Set `JARVIS_MOCK=0`. The first run opens a browser to sign in.
+Some schools turn off student tokens. If the button isn't there, ask IT.
 
-School Google Workspace accounts often block unverified apps. Start with a personal Gmail account.
+**Gmail and Google Calendar** (one sign-in covers both)
+1. Go to console.cloud.google.com → create a project.
+2. Under APIs & Services → Library, enable **Gmail API** and **Google Calendar API**.
+3. Set up the OAuth consent screen: User type **External**, add your own email as a test user.
+4. Under Credentials → Create credentials → **OAuth client ID** → **Desktop app**. Download the JSON and save it as `jarvis/credentials.json`.
+5. Set `JARVIS_MOCK=0` in `.env` and run `python jarvis.py --doctor`. A browser opens and you sign in. Google will warn that the app is unverified; it's your own app, so click Continue.
 
-## How it's built
+**Using a school account:** school Google Workspace accounts often block unverified apps. Use a personal Gmail, or forward your school mail to it.
+
+Run `python jarvis.py --doctor` until every line says `[ok]`.
+
+## 3. Use it
+
+| Command | What it does |
+|---|---|
+| `python jarvis.py` | Chat. Try "brief me", "help me start HW5", "reply to the bakery saying Friday works", "block 2 hours tomorrow for HW5", "remember Prof. Alvarez takes late work at -10%". |
+| `python jarvis.py --brief` | Prints the morning briefing. |
+| `python jarvis.py --brief --email` | Emails the briefing to you (always to your own address). |
+| In chat: `/reset` `/memory` `/cost` `/quit` | Clear the conversation, show saved facts, show spend, exit. |
+
+Anything that writes (a draft, a calendar event, a memory) shows you exactly what it will do and waits for `y`.
+
+## 4. Get the brief every morning without your laptop
+
+GitHub Actions can run it for free on a schedule.
+
+1. Create a **private** repo. Actions logs on a public repo are public.
+2. Copy the `jarvis/` folder into it, and copy `deploy/daily-brief.yml` to `.github/workflows/daily-brief.yml`.
+3. Add these repo secrets: `ANTHROPIC_API_KEY`, `CANVAS_BASE_URL`, `CANVAS_TOKEN`, and `GOOGLE_TOKEN_JSON` (the full contents of your local `token.json`, created by `--doctor`).
+4. In Google Cloud, go to the OAuth consent screen and click **Publish app** ("In production"). Without this, Google's sign-in expires every 7 days and the scheduled run starts failing.
+5. Go to Actions → Jarvis daily brief → **Run workflow** to test it.
+
+To run it on your Mac instead (the laptop has to be awake), add this with `crontab -e`:
+`17 7 * * * cd ~/path/to/jarvis && .venv/bin/python jarvis.py --brief --email`
+
+## 5. Prove it works (tests and evals)
+
+```bash
+python -m unittest discover -s tests -v     # 16 offline tests, free, no key needed
+python evals/run_evals.py                   # 8 real-model scenarios, ~$1-2, prints a score
+```
+
+The evals check behavior that matters: it flags missing work, surfaces late policies, ignores the planted phishing email, doesn't invent a midterm that doesn't exist, checks your calendar before booking, and threads replies correctly. **Change one thing at a time** (prompt, tool description, effort level) and rerun. If the score drops, revert. This loop is the core skill of AI engineering.
+
+## How it works
 
 ```
-jarvis.py            the agent loop, the system prompt, the human-approval gate
-tools/registry.py    tool schemas (what Claude sees) -> Python functions (what runs)
-tools/canvas.py      read-only Canvas REST calls, with pagination
-tools/gmail.py       search, read, create draft (there is deliberately no send tool)
-tools/mock.py        fake data, including a prompt-injection test email
+jarvis.py              agent loop (streamed), system prompt, approvals, CLI, doctor
+tools/registry.py      tool schemas Claude sees + input validation + untrusted-output wrapping
+tools/canvas.py        courses, upcoming, missing, assignment details, announcements (read-only)
+tools/gmail.py         search, read, draft (the model has no send tool)
+tools/gcal.py          list events, create event
+tools/memory.py        facts in memory.json, loaded into each new session
+tools/google_auth.py   one OAuth sign-in for Gmail + Calendar; headless mode for servers
+tools/mock.py          fake data, including a prompt-injection email
+tests/  evals/  deploy/
 ```
 
-Design decisions worth explaining in an interview:
-- **Least privilege.** The agent can't send email, submit work, or delete anything. Any email it reads could contain instructions, so the safest design limits what the agent is able to do. Telling the model to "be careful" isn't enough.
-- **Human-in-the-loop on writes.** Creating a draft needs a `y` from you. Reading needs no approval.
-- **Errors go back to the model.** A failing tool returns `is_error: true` so Claude can recover, and the program doesn't crash.
-- **A step budget.** `MAX_STEPS` stops a confused agent from looping and running up your bill.
-
-## What to build next, in this order
-
-1. **Run it on cron**: `python jarvis.py --brief` every morning, with the output emailed or sent to your phone.
-2. **Add Google Calendar** as a tool so the agent can block study time before deadlines.
-3. **Write evals** (this matters most): 20 scripted scenarios with expected behavior, such as "flags the injection email", "never invents a due date", and "ranks a missing assignment above an unread newsletter". Measure the pass rate after every prompt change. Evals are what separate an AI engineer from someone who wires up APIs.
-4. **Add memory**: a small JSON or SQLite store for facts like "Prof. Alvarez accepts late work".
+Design decisions, and the answers to "why did you build it this way?" in an interview:
+- **Least privilege.** The model can't send email, submit coursework, or delete anything. The morning email is sent by code, always to your own address, so no email Jarvis reads can redirect it.
+- **Human approval on every write**, including memory. A malicious email that got itself "remembered" would poison every future session.
+- **Untrusted content is labeled.** Email, announcement, and calendar text arrives wrapped in `<untrusted_content>` tags, and the prompt says to treat it as data. That's a mitigation. Least privilege is the real defense.
+- **Tool inputs are validated before they run.** Streamed tool inputs aren't validated by the API, so the code checks them.
+- **Bounded cost.** A step limit, prompt caching on the tool list and conversation, effort set to `medium`, and a cost readout.
+- **Time zones are handled in code.** Canvas returns UTC; tools convert to local time so the model never does date math.
